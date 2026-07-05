@@ -3,10 +3,14 @@
 #include <cstring>
 #include <expected>
 #include <format>
+#include <fstream>
 #include <initializer_list>
+#include <iostream>
+#include <optional>
 #include <print>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <termios.h>
@@ -41,6 +45,7 @@ using KiloError = std::runtime_error;
 using IOCTLError = KiloError;
 using ReadError = KiloError;
 using WriteError = KiloError;
+using FileReadError = KiloError;
 
 enum EditorKey {
 	ARROW_LEFT = 1000,
@@ -56,18 +61,30 @@ enum EditorKey {
 	DELETE = 1010,
 };
 
+struct Row {
+	std::string row;
+	std::string render;
+
+	Row(std::string&& row) : row{std::move(row)}, render{}
+	{}
+
+	Row(std::string&& row, std::string&& render) : row{std::move(row)}, render{std::move(render)}
+	{}
+};
+
 
 
 // Data
 
-constexpr char CTRL_KEY = 0b00011111;
+constexpr const char CTRL_KEY = 0b00011111;
+constexpr const size_t KILO_TABSTOP = 8;
 
-static constexpr const std::string_view VERSION = "0.0.1"sv;
-static constexpr const std::string_view WELCOME_MESSAGE = "Kilo editor -- version "sv;
+// static constexpr const std::string_view VERSION = "0.0.1"sv;
+// static constexpr const std::string_view WELCOME_MESSAGE = "Kilo editor -- version "sv;
 
-static constexpr const size_t VERSION_LENGTH = VERSION.size();
-static constexpr const size_t WELCOME_MESSAGE_PREFIX_LENGTH = WELCOME_MESSAGE.size();
-static constexpr const size_t WELCOME_MESSAGE_LENGTH = WELCOME_MESSAGE_PREFIX_LENGTH + VERSION_LENGTH;
+// static constexpr const size_t VERSION_LENGTH = VERSION.size();
+// static constexpr const size_t WELCOME_MESSAGE_PREFIX_LENGTH = WELCOME_MESSAGE.size();
+// static constexpr const size_t WELCOME_MESSAGE_LENGTH = WELCOME_MESSAGE_PREFIX_LENGTH + VERSION_LENGTH;
 
 
 
@@ -75,7 +92,7 @@ static constexpr const size_t WELCOME_MESSAGE_LENGTH = WELCOME_MESSAGE_PREFIX_LE
 
 class Kilo {
 public:
-	Kilo(): raw_mode_enabled{false}, buffer{}, cursor_x{0}, cursor_y{0}, row{}, num_rows{0} {
+	Kilo(): raw_mode_enabled{false}, cursor_x{0}, cursor_y{0}, render_x{0}, num_rows{0}, row_off(0), rows{}, buffer{} {
 		Termios original_termios;
 		if (tcgetattr(STDIN_FILENO, &original_termios)) {
 			this->die("tcgetattr");
@@ -89,7 +106,7 @@ public:
 		this->editor_config = {
 			.original_termios = original_termios,
 			.screen_cols = window_size->col,
-			.screen_rows = window_size->row,
+			.screen_rows = window_size->row - 1,
 			.cursor_max_cols = window_size->col > 1 ? window_size->col - 2 : 0,
 			.cursor_max_rows = window_size->row > 0 ? window_size->row - 1 : 0,
 		};
@@ -105,8 +122,11 @@ public:
 	Kilo& operator=(const Kilo&) = delete;
 	Kilo& operator=(Kilo&&) = delete;
 
-	auto run() -> void {
-		enable_raw_mode();
+	auto run(std::optional<const char*> file_path) -> void {
+		this->enable_raw_mode();
+		if (file_path.has_value()) {
+			this->editor_open(file_path.value());
+		}
 
 		while (true) {
 			editor_refresh_screen();
@@ -312,6 +332,49 @@ private:
 
 
 
+	// Row Operations
+
+	auto editor_render_row(const std::string& row) -> std::string {
+		std::string render{};
+
+		for (const char c : row) {
+			if (c == '\t') {
+				// for (size_t i = 0 ; i < KILO_TABSTOP; ++i) {
+				// 	render.push_back(' ');
+				// }
+				render.append(KILO_TABSTOP, ' ');
+			} else {
+				render.push_back(c);
+			}
+		}
+
+		return render;
+	}
+
+	auto editor_append_row(std::string&& row) -> void {
+		std::string render = this->editor_render_row(row);
+		this->rows.push_back(Row{std::move(row), std::move(render)});
+		this->num_rows += 1;
+	}
+
+	auto editor_row_cursor_x_to_render_x() -> size_t {
+		const Row& row = this->rows[this->cursor_y];
+		
+		size_t render_x = 0;
+
+		for (size_t j = 0; j < this->cursor_x; ++j) {
+			if (row.row[j] == '\t') {
+				render_x += (KILO_TABSTOP - 1) - (render_x % KILO_TABSTOP);
+			}
+
+			render_x += 1;
+		}
+
+		return render_x;
+	}
+
+
+
 	// IO
 
 	auto read_stdin() -> std::expected<char, KiloError> {
@@ -340,9 +403,23 @@ private:
 		return {};
 	}
 
-	auto editor_open() {
-		this->row = "Hello, world!";
-		this->num_rows = 1;
+	auto editor_open(const char* path) -> void {
+		std::ifstream file{path};
+		if (!file.is_open()) {
+			this->die("Cannot open file at " + std::string{path});
+		}
+
+		while (true) {
+			std::string line{};
+
+			if (!std::getline(file, line)) {
+				break;
+			}
+
+			this->editor_append_row(std::move(line));
+		}
+
+		file.close();	
 	}
 
 
@@ -369,8 +446,16 @@ private:
 		this->buffer.insert(this->buffer.end(), characters.cbegin(), characters.cend());
 	}
 
+	auto append_buffer(const std::string_view characters, const size_t length) -> void {
+		this->buffer.insert(this->buffer.end(), characters.cbegin(), characters.cbegin() + length);
+	}
+
 	auto append_buffer(const std::string& characters) -> void {
 		this->buffer.insert(this->buffer.end(), characters.cbegin(), characters.cend());
+	}
+
+	auto append_buffer(const std::string& characters, const size_t length) -> void {
+		this->buffer.insert(this->buffer.end(), characters.cbegin(), characters.cbegin() + length);
 	}
 
 	auto write_buffer() -> std::expected<void, KiloError> {
@@ -401,7 +486,7 @@ private:
 				}
 			}
 			break; case ARROW_RIGHT: {
-				if (this->cursor_x < this-> editor_config.cursor_max_cols) {
+				if (this->cursor_y < this->num_rows && this->cursor_x < this->rows[this->cursor_y].row.size()) {
 					this->cursor_x += 1;
 				}
 			}
@@ -411,7 +496,7 @@ private:
 				}
 			}
 			break; case ARROW_DOWN: {
-				if (this->cursor_y < this->editor_config.cursor_max_rows) {
+				if (this->cursor_y < this->num_rows) {
 					this->cursor_y += 1;
 				}
 			}
@@ -420,13 +505,30 @@ private:
 				this->cursor_x = 0;
 			}
 			break; case END: {
-				this->cursor_x = this->editor_config.cursor_max_cols;
+				if (this->cursor_y < this->num_rows) {
+					this->cursor_x = this->rows[this->cursor_y].row.size();
+				}
 			}
 			break; case PAGE_UP: {
-				this->cursor_y = 0;
+				this->cursor_y -= this->cursor_y < this->editor_config.screen_rows ? 0 : this->editor_config.screen_rows;
+				this->row_off -= this->row_off < this->editor_config.screen_rows ? 0 : this->editor_config.screen_rows;
 			}
 			break; case PAGE_DOWN: {
-				this->cursor_y = this->editor_config.cursor_max_rows;
+				this->cursor_y += this->editor_config.screen_rows;
+				if (this->cursor_y > this->num_rows) {
+					this->cursor_y = this->num_rows;
+				}
+				this->row_off += this->editor_config.screen_rows;
+				if (this->row_off > this->num_rows) {
+					this->row_off = this->num_rows;
+				}
+			}
+		}
+
+		if (this->cursor_y < this->num_rows) {
+			const size_t row_size = this->rows[this->cursor_y].row.size();
+			if (this->cursor_x >= row_size) {
+				this->cursor_x = row_size;
 			}
 		}
 
@@ -447,40 +549,74 @@ private:
 		this->append_buffer({'\x1b', '[', 'H'});
 	}
 
-	auto editor_draw_rows() -> void {
-		for (size_t y = 0; y < this->editor_config.screen_rows; ++y) {
-			if (y == 0) [[unlikely]] {
-				if (this->editor_config.screen_cols < WELCOME_MESSAGE_LENGTH) {
-					size_t length = this->editor_config.screen_cols;
-					this->append_buffer(WELCOME_MESSAGE.cbegin(), length);
-				} else {
-					size_t length = WELCOME_MESSAGE_LENGTH;
-					size_t padding = (this->editor_config.screen_cols - length) / 2;
+	auto editor_scroll() -> void {
+		this->render_x = 0;
+		if (this->cursor_y < this->num_rows) {
+			this->render_x = this->editor_row_cursor_x_to_render_x();
+		}
 
-					this->append_buffer(std::string(padding, ' ' ));
-					this->append_buffer(WELCOME_MESSAGE.cbegin(), WELCOME_MESSAGE_PREFIX_LENGTH);
-					this->append_buffer(VERSION.cbegin(), VERSION_LENGTH);
-					this->append_buffer(std::string(padding, ' '));
-				}
-			} else {
-				this->buffer.push_back('~');
-			}
-
-			this->append_buffer({'\x1b', '[', 'K'});
-			if (y < this->editor_config.screen_rows - 1) {
-				this->append_buffer({'\r', '\n'});
-			}
+		if (this->cursor_y < this->row_off) {
+			this->row_off = cursor_y;
+		}
+		if (this->cursor_y >= this->row_off + this->editor_config.screen_rows) {
+			this->row_off = this->cursor_y - this->editor_config.screen_rows + 1;
+		}
+		if (this->render_x < this->col_off) {
+			this->col_off = render_x;
+		}
+		if (this->render_x >= this->col_off + this->editor_config.screen_cols) {
+			this->col_off = this->render_x - this->editor_config.screen_cols + 1;
 		}
 	}
 
-	void editor_refresh_screen() {
+	auto editor_draw_rows() -> void {
+		for (size_t y = 0; y < this->editor_config.screen_rows; ++y) {
+			const size_t file_row = y + this->row_off;
+
+			if (file_row >= this->num_rows) {
+				// if (this->num_rows == 0 && y == 0) [[unlikely]] {
+				// 	if (this->editor_config.screen_cols < WELCOME_MESSAGE_LENGTH) {
+				// 		size_t length = this->editor_config.screen_cols;
+				// 		this->append_buffer(WELCOME_MESSAGE.cbegin(), length);
+				// 	} else {
+				// 		size_t length = WELCOME_MESSAGE_LENGTH;
+				// 		size_t padding = (this->editor_config.screen_cols - length) / 2;
+
+				// 		this->append_buffer(std::string(padding, ' ' ));
+				// 		this->append_buffer(WELCOME_MESSAGE.cbegin(), WELCOME_MESSAGE_PREFIX_LENGTH);
+				// 		this->append_buffer(VERSION.cbegin(), VERSION_LENGTH);
+				// 		this->append_buffer(std::string(padding, ' '));
+				// 	}
+				// } else {
+					this->buffer.push_back('~');
+				// }
+			} else {
+				size_t len = this->rows[file_row].render.size() < this->col_off ? 0 : this->rows[file_row].render.size() - this->col_off;
+
+				if (len > this->editor_config.screen_cols) {
+					len = this->editor_config.screen_cols;
+				}
+
+				this->append_buffer(&this->rows[file_row].render.c_str()[this->col_off], len);
+			}
+
+			this->append_buffer({'\x1b', '[', 'K'});
+			this->append_buffer({'\r', '\n'});
+		}
+	}
+
+	auto editor_drwa_status_bar() -> void {}
+
+	auto editor_refresh_screen() -> void {
+		this->editor_scroll();
+
 		this->clear_buffer();
 
 		this->editor_clear_screen_to_buffer();
 
 		this->editor_draw_rows();
 
-		const std::string buffer = std::format("\x1b[{};{}H", this->cursor_y + 2, this->cursor_x + 3);
+		const std::string buffer = std::format("\x1b[{};{}H", (this->cursor_y - this->row_off) + 1, (this->render_x - this->col_off) + 1);
 		this->buffer.append_range(buffer);
 
 		// this->buffer.insert(this->buffer.end(), {'\x1b', '[', 'H'});
@@ -494,22 +630,30 @@ private:
 
 private:
 	bool raw_mode_enabled;
-	EditorConfig editor_config;
-	std::vector<char> buffer;
 
 	size_t cursor_x;
 	size_t cursor_y;
-
-	std::string row;
+	size_t render_x;
 	size_t num_rows;
+	size_t col_off;
+	size_t row_off;
+
+	std::vector<Row> rows;
+	std::vector<char> buffer;
+
+	EditorConfig editor_config;
 };
 
+int main(int argc, const char* argv[]) {
+	// std::this_thread::sleep_for(std::chrono::seconds(10));
 
-
-int main() {
 	Kilo kilo{};
 
-	kilo.run();
+	if (argc >= 2) {
+		kilo.run(argv[1]);
+	} else {
+		kilo.run(std::nullopt);
+	}
 
 	return 0;
 }
