@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+#include <ranges>
 
 #include <termios.h>
 #include <unistd.h>
@@ -88,11 +91,35 @@ constexpr const size_t KILO_TABSTOP = 8;
 
 
 
+// Functions
+
+auto string_split(std::string_view str, char delimiter) {
+    return
+        str
+        | std::views::split(delimiter)
+        | std::views::transform([](const auto& i) {
+			return std::string_view(i);
+		});
+}
+
+
+
 // Editor
 
 class Kilo {
 public:
-	Kilo(): raw_mode_enabled{false}, cursor_x{0}, cursor_y{0}, render_x{0}, num_rows{0}, row_off(0), rows{}, buffer{} {
+	Kilo()
+		: raw_mode_enabled{false}
+		, cursor_x{0}
+		, cursor_y{0}
+		, render_x{0}
+		, num_rows{0}
+		, row_off(0)
+		, filename{std::nullopt}
+		, status_message{}
+		, status_message_time{std::chrono::steady_clock::now()}
+		, rows{}
+		, buffer{} {
 		Termios original_termios;
 		if (tcgetattr(STDIN_FILENO, &original_termios)) {
 			this->die("tcgetattr");
@@ -106,7 +133,7 @@ public:
 		this->editor_config = {
 			.original_termios = original_termios,
 			.screen_cols = window_size->col,
-			.screen_rows = window_size->row - 1,
+			.screen_rows = window_size->row - 2,
 			.cursor_max_cols = window_size->col > 1 ? window_size->col - 2 : 0,
 			.cursor_max_rows = window_size->row > 0 ? window_size->row - 1 : 0,
 		};
@@ -138,6 +165,11 @@ public:
 				this->die(editor_process_keypress_result.error().what());
 			}
 		}
+	}
+
+	auto editor_set_status_message(std::string&& message) -> void {
+		this->status_message = std::move(message);
+		this->status_message_time = std::chrono::steady_clock::now();
 	}
 
 private:
@@ -419,6 +451,12 @@ private:
 			this->editor_append_row(std::move(line));
 		}
 
+		const std::string_view path_view = std::string_view{path};
+		const size_t last_slash = path_view.rfind('/');
+		const std::string_view filename = path_view.substr(last_slash == path_view.npos ? 0 : (last_slash + 1));
+		
+		this->filename = filename;
+
 		file.close();	
 	}
 
@@ -428,6 +466,10 @@ private:
 
 	auto clear_buffer() -> void {
 		this->buffer.clear();
+	}
+
+	auto append_buffer(char c) -> void {
+		this->buffer.push_back(c);
 	}
 
 	auto append_buffer(std::initializer_list<char> characters) -> void {
@@ -510,15 +552,17 @@ private:
 				}
 			}
 			break; case PAGE_UP: {
-				this->cursor_y -= this->cursor_y < this->editor_config.screen_rows ? 0 : this->editor_config.screen_rows;
-				this->row_off -= this->row_off < this->editor_config.screen_rows ? 0 : this->editor_config.screen_rows;
+				const size_t screen_rows = this->editor_config.screen_rows - 1;
+				this->cursor_y -= this->cursor_y < screen_rows ? 0 : screen_rows;
+				this->row_off -= this->row_off < screen_rows ? 0 : screen_rows;
 			}
 			break; case PAGE_DOWN: {
-				this->cursor_y += this->editor_config.screen_rows;
+				const size_t screen_rows = this->editor_config.screen_rows - 1;
+				this->cursor_y += screen_rows;
 				if (this->cursor_y > this->num_rows) {
 					this->cursor_y = this->num_rows;
 				}
-				this->row_off += this->editor_config.screen_rows;
+				this->row_off += screen_rows;
 				if (this->row_off > this->num_rows) {
 					this->row_off = this->num_rows;
 				}
@@ -605,7 +649,41 @@ private:
 		}
 	}
 
-	auto editor_drwa_status_bar() -> void {}
+	auto editor_draw_status_bar() -> void {
+		const std::string status = std::format("{} - {} lines", this->filename.has_value() ? this->filename.value() : "[No Name]", this->num_rows);
+		const size_t status_length = status.length();
+
+		const std::string cursor_y_at = std::format("{}:{}/{}", this->cursor_y + 1, this->cursor_x + 1, this->num_rows);
+		const size_t cursor_y_at_length = cursor_y_at.length();
+
+		this->append_buffer({'\x1b', '[', '7', 'm'});
+
+		const size_t length = status_length > this->editor_config.screen_cols ? this->editor_config.screen_cols : status_length;
+		this->append_buffer(status, length);
+
+		for (size_t i = status_length; i < this->editor_config.screen_cols; ++i) {
+			if (this->editor_config.screen_cols - i == cursor_y_at_length) [[unlikely]] {
+				this->append_buffer(cursor_y_at);
+				break;
+			} else {
+				this->append_buffer(' ');
+			}
+		}
+		this->append_buffer({'\x1b', '[', 'm'});
+		this->append_buffer({'\r', '\n'});
+	}
+
+	auto editor_draw_message_bar() -> void {
+		this->append_buffer({'\x1b', '[', 'K'});
+
+		const size_t length = this->status_message.size() > this->editor_config.screen_cols ? this->editor_config.screen_cols : this->status_message.size();
+
+		const size_t time_diff = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - this->status_message_time).count();
+
+		if (length > 0 && time_diff < 5) {
+			this->append_buffer(this->status_message, length);
+		}
+	}
 
 	auto editor_refresh_screen() -> void {
 		this->editor_scroll();
@@ -615,6 +693,8 @@ private:
 		this->editor_clear_screen_to_buffer();
 
 		this->editor_draw_rows();
+		this->editor_draw_status_bar();
+		this->editor_draw_message_bar();
 
 		const std::string buffer = std::format("\x1b[{};{}H", (this->cursor_y - this->row_off) + 1, (this->render_x - this->col_off) + 1);
 		this->buffer.append_range(buffer);
@@ -638,6 +718,11 @@ private:
 	size_t col_off;
 	size_t row_off;
 
+	std::optional<std::string> filename;
+
+	std::string status_message;
+	std::chrono::time_point<std::chrono::steady_clock> status_message_time;
+
 	std::vector<Row> rows;
 	std::vector<char> buffer;
 
@@ -649,6 +734,7 @@ int main(int argc, const char* argv[]) {
 
 	Kilo kilo{};
 
+	kilo.editor_set_status_message("HELP: Ctrl-Q = quit");
 	if (argc >= 2) {
 		kilo.run(argv[1]);
 	} else {
