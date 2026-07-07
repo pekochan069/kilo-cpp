@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,7 +11,6 @@
 #include <print>
 #include <stdexcept>
 #include <system_error>
-#include <thread>
 #include <vector>
 #include <ranges>
 
@@ -51,17 +49,17 @@ using WriteError = KiloError;
 using FileReadError = KiloError;
 
 enum EditorKey {
+	BACKSPACE=127,
 	ARROW_LEFT = 1000,
 	ARROW_RIGHT = 1001,
 	ARROW_UP = 1002,
 	ARROW_DOWN = 1003,
+	DELETE = 1004,
+	HOME = 1005,
+	END = 1006,
+	PAGE_UP = 1007,
+	PAGE_DOWN = 1008,
 
-	HOME = 1004,
-	END = 1005,
-	PAGE_UP = 1006,
-	PAGE_DOWN = 1007,
-
-	DELETE = 1010,
 };
 
 struct Row {
@@ -81,6 +79,7 @@ struct Row {
 
 constexpr const char CTRL_KEY = 0b00011111;
 constexpr const size_t KILO_TABSTOP = 8;
+constexpr const size_t KILO_QUIT_TIMES = 3;
 
 // static constexpr const std::string_view VERSION = "0.0.1"sv;
 // static constexpr const std::string_view WELCOME_MESSAGE = "Kilo editor -- version "sv;
@@ -109,12 +108,16 @@ auto string_split(std::string_view str, char delimiter) {
 class Kilo {
 public:
 	Kilo()
-		: raw_mode_enabled{false}
+		: should_run{true}
+		, raw_mode_enabled{false}
 		, cursor_x{0}
 		, cursor_y{0}
 		, render_x{0}
 		, num_rows{0}
 		, row_off(0)
+		, dirty{0}
+		, quit_times{KILO_QUIT_TIMES}
+		, path{std::nullopt}
 		, filename{std::nullopt}
 		, status_message{}
 		, status_message_time{std::chrono::steady_clock::now()}
@@ -139,6 +142,12 @@ public:
 		};
 	}
 	~Kilo() {
+		const auto clear_screen_result = this->editor_clear_screen();
+
+		if (!clear_screen_result.has_value()) {
+			this->die(clear_screen_result.error().what());
+		}
+
 		if (this->raw_mode_enabled) {
 			this->disable_raw_mode();
 		}
@@ -152,10 +161,11 @@ public:
 	auto run(std::optional<const char*> file_path) -> void {
 		this->enable_raw_mode();
 		if (file_path.has_value()) {
-			this->editor_open(file_path.value());
+			this->path = file_path;
+			this->editor_read_file(file_path.value());
 		}
 
-		while (true) {
+		while (this->should_run) {
 			editor_refresh_screen();
 
 			const int64_t c = editor_read_key();
@@ -383,10 +393,15 @@ private:
 		return render;
 	}
 
+	auto editor_update_row(Row& row) -> void {
+		row.render = this->editor_render_row(row.row);
+	}
+
 	auto editor_append_row(std::string&& row) -> void {
 		std::string render = this->editor_render_row(row);
 		this->rows.push_back(Row{std::move(row), std::move(render)});
 		this->num_rows += 1;
+		this->dirty += 1;
 	}
 
 	auto editor_row_cursor_x_to_render_x() -> size_t {
@@ -403,6 +418,47 @@ private:
 		}
 
 		return render_x;
+	}
+
+	auto editor_row_insert_char(Row& row, const size_t at, const char c) -> void {
+		const size_t cursor_x = at > row.row.size() ? row.row.size() : at;
+		row.row.insert(cursor_x, 1, c);
+		this->editor_update_row(row);
+		this->dirty += 1;
+	}
+
+	auto editor_row_delete_char(Row& row, const size_t at) -> void {
+		if (at >= row.row.size()) {
+			return;
+		}
+
+		row.row.erase(at, 1);
+		this->editor_update_row(row);
+		this->dirty += 1;
+	}
+
+
+
+	// Editor Operations
+
+	auto editor_insert_char(const char c) -> void {
+		if (this->cursor_y == this->num_rows) {
+			this->editor_append_row("");
+		}
+
+		this->editor_row_insert_char(this->rows[this->cursor_y], this->cursor_x, c);
+		this->cursor_x += 1;
+	}
+
+	auto editor_delete_char() {
+		if (this->cursor_y == this->num_rows) {
+			return;
+		}
+
+		if (this->cursor_x > 0) {
+			this->editor_row_delete_char(this->rows[this->cursor_y], this->cursor_x - 1);
+			this->cursor_x -= 1;
+		}
 	}
 
 
@@ -427,7 +483,7 @@ private:
 		return {};
 	}
 
-	auto write_stdout(const char* buffer, size_t buffer_size) -> std::expected<void, KiloError> {
+	auto write_stdout(const char* buffer, const size_t buffer_size) -> std::expected<void, KiloError> {
 		if (write(STDOUT_FILENO, buffer, buffer_size) != static_cast<ssize_t>(buffer_size)) {
 			return std::unexpected(WriteError("write failed"));
 		}
@@ -435,16 +491,16 @@ private:
 		return {};
 	}
 
-	auto editor_open(const char* path) -> void {
-		std::ifstream file{path};
-		if (!file.is_open()) {
+	auto editor_read_file(const char* path) -> void {
+		std::ifstream ifs{path};
+		if (!ifs.is_open()) {
 			this->die("Cannot open file at " + std::string{path});
 		}
 
 		while (true) {
 			std::string line{};
 
-			if (!std::getline(file, line)) {
+			if (!std::getline(ifs, line)) {
 				break;
 			}
 
@@ -457,7 +513,32 @@ private:
 		
 		this->filename = filename;
 
-		file.close();	
+		ifs.close();	
+
+		this->dirty = 0;
+	}
+
+	auto editor_write_file() -> void {
+		if (!this->path.has_value()) {
+			this->editor_set_status_message("File path not set");
+			return;
+		}
+
+		std::ofstream ofs{this->path.value()};
+
+		if (!ofs.is_open()) {
+			this->editor_set_status_message("Can't save!");
+			return;
+		}
+
+		for (const Row& row : this->rows) {
+			ofs << row.row << '\n';
+		}
+
+		ofs.close();
+
+		this->dirty = 0;
+		this->editor_set_status_message(std::format("File saved at {}", this->path.value()));
 	}
 
 
@@ -468,11 +549,11 @@ private:
 		this->buffer.clear();
 	}
 
-	auto append_buffer(char c) -> void {
+	auto append_buffer(const char c) -> void {
 		this->buffer.push_back(c);
 	}
 
-	auto append_buffer(std::initializer_list<char> characters) -> void {
+	auto append_buffer(const std::initializer_list<char> characters) -> void {
 		this->buffer.insert(this->buffer.end(), characters);
 	}
 
@@ -510,64 +591,68 @@ private:
 
 	auto editor_process_keypress(const int64_t c) -> std::expected<void, KiloError> {
 		switch (c) {
-			// Quit
 			break; case CTRL_KEY & 'q': {
-				const auto clear_screen_result = this->editor_clear_screen();
-
-				if (!clear_screen_result.has_value()) {
-					this->die(clear_screen_result.error().what());
+				if (this->dirty > 0 && this->quit_times > 0) {
+					this->editor_set_status_message(std::format("File has unsaved changes. Press Ctrl-Q {} times to quit.", this->quit_times));
+					this->quit_times -= 1;
+					return {};
 				}
+				this->quit();
+			}
 
-				exit(0);
+			break; case CTRL_KEY & 's': {
+				this->save();
+			}
+
+			break; case '\r': {
+			}
+
+			break; case BACKSPACE: case CTRL_KEY & 'h': {
+				this->backspace();
 			}
 
 			// Move Cursor
 			break; case ARROW_LEFT: {
-				if (this->cursor_x > 0) {
-					this->cursor_x -= 1;
-				}
+				this->arrow_left();
 			}
 			break; case ARROW_RIGHT: {
-				if (this->cursor_y < this->num_rows && this->cursor_x < this->rows[this->cursor_y].row.size()) {
-					this->cursor_x += 1;
-				}
+				this->arrow_right();
 			}
 			break; case ARROW_UP: {
-				if (this->cursor_y > 0) {
-					this->cursor_y -= 1;
-				}
+				this->arrow_up();
 			}
 			break; case ARROW_DOWN: {
-				if (this->cursor_y < this->num_rows) {
-					this->cursor_y += 1;
-				}
+				this->arrow_down();	
+			}
+
+			break; case DELETE: {
+				this->cursor_x += 1;
+				this->backspace();
 			}
 
 			break; case HOME: {
-				this->cursor_x = 0;
+				this->home();
 			}
 			break; case END: {
-				if (this->cursor_y < this->num_rows) {
-					this->cursor_x = this->rows[this->cursor_y].row.size();
-				}
+				this->end();
 			}
 			break; case PAGE_UP: {
-				const size_t screen_rows = this->editor_config.screen_rows - 1;
-				this->cursor_y -= this->cursor_y < screen_rows ? 0 : screen_rows;
-				this->row_off -= this->row_off < screen_rows ? 0 : screen_rows;
+				this->page_up();
 			}
 			break; case PAGE_DOWN: {
-				const size_t screen_rows = this->editor_config.screen_rows - 1;
-				this->cursor_y += screen_rows;
-				if (this->cursor_y > this->num_rows) {
-					this->cursor_y = this->num_rows;
-				}
-				this->row_off += screen_rows;
-				if (this->row_off > this->num_rows) {
-					this->row_off = this->num_rows;
-				}
+				this->page_down();
+			}
+
+			// Ignored
+			break; case CTRL_KEY & 'l': {}
+			break; case '\x1b': {}
+
+			break; default: {
+				this->editor_insert_char(c);
 			}
 		}
+
+		quit_times = KILO_QUIT_TIMES;
 
 		if (this->cursor_y < this->num_rows) {
 			const size_t row_size = this->rows[this->cursor_y].row.size();
@@ -577,6 +662,70 @@ private:
 		}
 
 		return {};
+	}
+
+	auto quit() -> void {
+		this->should_run = false;
+	}
+
+	auto save() -> void {
+		this->editor_write_file();
+	}
+
+	auto backspace() -> void {
+		this->editor_delete_char();
+	}
+
+	auto arrow_left() -> void {
+		if (this->cursor_x > 0) {
+			this->cursor_x -= 1;
+		}
+	}
+
+	auto arrow_right() -> void {
+		if (this->cursor_y < this->num_rows && this->cursor_x < this->rows[this->cursor_y].row.size()) {
+			this->cursor_x += 1;
+		}
+	}
+
+	auto arrow_up() -> void {
+		if (this->cursor_y > 0) {
+			this->cursor_y -= 1;
+		}
+	}
+
+	auto arrow_down() -> void {
+		if (this->cursor_y < this->num_rows) {
+			this->cursor_y += 1;
+		}
+	}
+
+	auto home() -> void {
+		this->cursor_x = 0;
+	}
+
+	auto end() -> void {
+		if (this->cursor_y < this->num_rows) {
+			this->cursor_x = this->rows[this->cursor_y].row.size();
+		}
+	}
+
+	auto page_up() -> void {
+		const size_t screen_rows = this->editor_config.screen_rows - 1;
+		this->cursor_y -= this->cursor_y < screen_rows ? this->cursor_y : screen_rows;
+		this->row_off -= this->row_off < screen_rows ? this->row_off : screen_rows;
+	}
+
+	auto page_down() -> void {
+		const size_t screen_rows = this->editor_config.screen_rows - 1;
+		this->cursor_y += screen_rows;
+		if (this->cursor_y > this->num_rows) {
+			this->cursor_y = this->num_rows;
+		}
+		this->row_off += screen_rows;
+		if (this->row_off > this->num_rows) {
+			this->row_off = this->num_rows;
+		}
 	}
 
 
@@ -650,7 +799,7 @@ private:
 	}
 
 	auto editor_draw_status_bar() -> void {
-		const std::string status = std::format("{} - {} lines", this->filename.has_value() ? this->filename.value() : "[No Name]", this->num_rows);
+		const std::string status = std::format("{} - {} lines{}", this->filename.has_value() ? this->filename.value() : "[No Name]", this->num_rows, this->dirty > 0 ? " (modified)" : "");
 		const size_t status_length = status.length();
 
 		const std::string cursor_y_at = std::format("{}:{}/{}", this->cursor_y + 1, this->cursor_x + 1, this->num_rows);
@@ -709,6 +858,8 @@ private:
 	}
 
 private:
+	bool should_run;
+
 	bool raw_mode_enabled;
 
 	size_t cursor_x;
@@ -717,7 +868,10 @@ private:
 	size_t num_rows;
 	size_t col_off;
 	size_t row_off;
+	size_t dirty;
+	size_t quit_times;
 
+	std::optional<std::string> path;
 	std::optional<std::string> filename;
 
 	std::string status_message;
@@ -734,7 +888,7 @@ int main(int argc, const char* argv[]) {
 
 	Kilo kilo{};
 
-	kilo.editor_set_status_message("HELP: Ctrl-Q = quit");
+	kilo.editor_set_status_message("HELP: Ctrl-S = save | Ctrl-Q = quit");
 	if (argc >= 2) {
 		kilo.run(argv[1]);
 	} else {
