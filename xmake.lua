@@ -6,7 +6,7 @@ target("kilo-cpp")
     set_kind("binary")
     add_files("src/*.cpp")
 
-    set_languages("c++23")
+    set_languages("c++26")
 
     set_toolchains("gcc")
 

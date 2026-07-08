@@ -14,6 +14,7 @@
 #include <system_error>
 #include <vector>
 #include <ranges>
+#include <functional>
 
 #include <termios.h>
 #include <unistd.h>
@@ -118,6 +119,8 @@ public:
 		, row_off(0)
 		, dirty{0}
 		, quit_times{KILO_QUIT_TIMES}
+		, find_last_match{0}
+		, find_direction{0}
 		, path{std::nullopt}
 		, filename{std::nullopt}
 		, status_message{}
@@ -410,6 +413,25 @@ private:
 		this->dirty += 1;
 	}
 
+	auto editor_row_render_x_to_cursor_x(const Row& row, const size_t rx) -> size_t {
+		const size_t row_size = row.row.size();
+		size_t current_rx = 0;
+
+		size_t cx = 0;
+		for (; cx < row_size; ++cx) {
+			if (row.row[cx] == '\t') {
+				current_rx += (KILO_TABSTOP - 1) - (current_rx % KILO_TABSTOP);
+			}
+			current_rx += 1;
+
+			if (current_rx > rx) {
+				return cx;
+			}
+		}
+
+		return cx;
+	}
+
 	auto editor_row_cursor_x_to_render_x() -> size_t {
 		const Row& row = this->rows[this->cursor_y];
 		
@@ -600,6 +622,68 @@ private:
 
 
 
+	// Find
+	auto editor_find_callback(const std::string_view query, const int64_t key) -> void {
+		if (key == '\r' || key == '\x1b') {
+			this->find_last_match = -1;
+			this->find_direction = 1;
+
+			return;
+		} else if (key == ARROW_RIGHT || key == ARROW_DOWN) {
+			this->find_direction = 1;
+		}
+		else if (key == ARROW_LEFT || key == ARROW_UP) {
+			this->find_direction = -1;
+		} else {
+			this->find_last_match = -1;
+			this->find_direction = 1;
+		}
+
+		if (this->find_last_match == -1) {
+			this->find_direction = 1;
+		}
+
+		int64_t current = this->find_last_match;
+
+		for (size_t i = 0; i < this->num_rows; ++i) {
+			current += this->find_direction;
+
+			if (current == -1) {
+				current = this->num_rows - 1;
+			} else if (current == static_cast<int64_t>(this->num_rows)) {
+				current = 0;
+			}
+
+			const Row& row = this->rows[current];
+
+			const size_t find = row.row.find(query);
+			if (find != std::string::npos) {
+				this->find_last_match = current;
+				this->cursor_y = static_cast<size_t>(current);
+				this->cursor_x = find;
+				this->row_off = this->num_rows;
+				break;
+			}
+		}
+	}
+
+	auto editor_find() {
+		const size_t original_cursor_x = this->cursor_x;
+		const size_t original_cursor_y = this->cursor_y;
+		const size_t original_col_off = this->col_off;
+		const size_t original_row_off = this->row_off;
+
+		std::optional<std::string> optional_query = this->editor_prompt("Search", [this](const std::string_view query, const int64_t key){this->editor_find_callback(query, key);});
+		if (!optional_query) {
+			this->cursor_x = original_cursor_x;
+			this->cursor_y = original_cursor_y;
+			this->col_off = original_col_off;
+			this->row_off = original_row_off;
+		}
+	}
+
+
+
 	// Buffer
 
 	auto clear_buffer() -> void {
@@ -646,22 +730,28 @@ private:
 
 	// Input
 
-	auto editor_prompt(const std::string_view prompt) -> std::optional<std::string> {
+	auto editor_prompt(const std::string_view prompt, std::optional<std::function_ref<void(const std::string_view, const int64_t)>> callback = std::nullopt) -> std::optional<std::string> {
 		std::string buffer{};
 		buffer.reserve(128);
 
 		while (true) {
-			this->editor_set_status_message(std::format("{}: {}", prompt, buffer));
+			this->editor_set_status_message(std::format("{}: {} (ESC to cancel)", prompt, buffer));
 			this->editor_refresh_screen();
 
 			const int64_t c = this->editor_read_key();
 
 			if (c == '\x1b') {
 				this->editor_set_status_message("");
+				if (callback.has_value()) {
+					callback.value()(std::string_view{buffer}, c);
+				}
 				return std::nullopt;
 			} else if (c == '\r') {
 				if (buffer.size() != 0) {
 					this->editor_set_status_message(std::string{""});
+					if (callback.has_value()) {
+						callback.value()(std::string_view{buffer}, c);
+					}
 					return buffer;
 				}
 			} else if (c == BACKSPACE || c == (CTRL_KEY & 'h')) {
@@ -670,6 +760,10 @@ private:
 				}
 			} else if (!std::iscntrl(c) && c < 128) {
 				buffer.push_back(c);
+			}
+
+			if (callback.has_value()) {
+				callback.value()(std::string_view{buffer}, c);
 			}
 		}
 	}
@@ -687,6 +781,10 @@ private:
 
 			break; case CTRL_KEY & 's': {
 				this->save();
+			}
+
+			break; case CTRL_KEY & 'f': {
+				this->find();
 			}
 
 			break; case '\r': {
@@ -756,6 +854,10 @@ private:
 
 	auto save() -> void {
 		this->editor_write_file();
+	}
+
+	auto find() -> void {
+		this->editor_find();
 	}
 
 	auto enter() -> void {
@@ -960,6 +1062,8 @@ private:
 	size_t row_off;
 	size_t dirty;
 	size_t quit_times;
+	int64_t find_last_match;
+	size_t find_direction;
 
 	std::optional<std::string> path;
 	std::optional<std::string> filename;
@@ -978,7 +1082,7 @@ int main(int argc, const char* argv[]) {
 
 	Kilo kilo{};
 
-	kilo.editor_set_status_message("HELP: Ctrl-S = save | Ctrl-Q = quit");
+	kilo.editor_set_status_message("HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find");
 	if (argc >= 2) {
 		kilo.run(argv[1]);
 	} else {
