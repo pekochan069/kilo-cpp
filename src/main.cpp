@@ -1,3 +1,4 @@
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -397,9 +398,14 @@ private:
 		row.render = this->editor_render_row(row.row);
 	}
 
-	auto editor_append_row(std::string&& row) -> void {
+	auto editor_insert_row(const size_t at, std::string&& row) -> void {
+		if (at > this->num_rows) {
+			return;
+		}
+
 		std::string render = this->editor_render_row(row);
-		this->rows.push_back(Row{std::move(row), std::move(render)});
+
+		this->rows.insert(this->rows.begin() + at, Row{std::move(row), std::move(render)});
 		this->num_rows += 1;
 		this->dirty += 1;
 	}
@@ -427,6 +433,13 @@ private:
 		this->dirty += 1;
 	}
 
+	auto editor_row_append_string(Row& row, const std::string_view str) -> void {
+		row.row.insert(row.row.end(), str.cbegin(), str.cend());
+		this->editor_update_row(row);
+		this->dirty += 1;
+	}
+
+
 	auto editor_row_delete_char(Row& row, const size_t at) -> void {
 		if (at >= row.row.size()) {
 			return;
@@ -437,13 +450,24 @@ private:
 		this->dirty += 1;
 	}
 
+	auto editor_delete_row(const size_t at) -> void {
+		if (this->num_rows <= at) {
+			return;
+		}
+
+		this->rows.erase(this->rows.begin() + at);
+
+		this->num_rows -= 1;
+		this->dirty += 1;
+	}
+
 
 
 	// Editor Operations
 
 	auto editor_insert_char(const char c) -> void {
 		if (this->cursor_y == this->num_rows) {
-			this->editor_append_row("");
+			this->editor_insert_row(this->num_rows, "");
 		}
 
 		this->editor_row_insert_char(this->rows[this->cursor_y], this->cursor_x, c);
@@ -454,11 +478,32 @@ private:
 		if (this->cursor_y == this->num_rows) {
 			return;
 		}
+		if (this->cursor_x == 0 && this->cursor_y == 0) [[unlikely]] {
+			return;
+		}
 
 		if (this->cursor_x > 0) {
 			this->editor_row_delete_char(this->rows[this->cursor_y], this->cursor_x - 1);
 			this->cursor_x -= 1;
+		} else {
+			this->cursor_x = this->rows[this->cursor_y - 1].row.size();
+			this->editor_row_append_string(this->rows[this->cursor_y - 1], this->rows[this->cursor_y].row);
+			this->editor_delete_row(this->cursor_y);
+			this->cursor_y -= 1;
 		}
+	}
+
+	auto editor_insert_new_line() -> void {
+		if (this->cursor_x == 0) {
+			this->editor_insert_row(this->cursor_y, "");
+		} else {
+			this->editor_insert_row(this->cursor_y + 1, this->rows[this->cursor_y].row.substr(this->cursor_x));
+			this->rows[this->cursor_y].row.resize(this->cursor_x);
+			this->editor_update_row(this->rows[this->cursor_y]);
+		}
+
+		this->cursor_y += 1;
+		this->cursor_x = 0;
 	}
 
 
@@ -497,6 +542,7 @@ private:
 			this->die("Cannot open file at " + std::string{path});
 		}
 
+		size_t line_num = 0;
 		while (true) {
 			std::string line{};
 
@@ -504,7 +550,8 @@ private:
 				break;
 			}
 
-			this->editor_append_row(std::move(line));
+			this->editor_insert_row(line_num, std::move(line));
+			line_num += 1;
 		}
 
 		const std::string_view path_view = std::string_view{path};
@@ -519,9 +566,19 @@ private:
 	}
 
 	auto editor_write_file() -> void {
-		if (!this->path.has_value()) {
-			this->editor_set_status_message("File path not set");
-			return;
+		if (!this->path) {
+			this->path = this->editor_prompt("Save as");
+
+			if (!this->path.has_value()) {
+				this->editor_set_status_message("Save aborted");
+				return;
+			}
+
+			const std::string_view path_view = std::string_view{this->path.value()};
+			const size_t last_slash = path_view.rfind('/');
+			const std::string_view filename = path_view.substr(last_slash == path_view.npos ? 0 : (last_slash + 1));
+			
+			this->filename = filename;
 		}
 
 		std::ofstream ofs{this->path.value()};
@@ -589,6 +646,34 @@ private:
 
 	// Input
 
+	auto editor_prompt(const std::string_view prompt) -> std::optional<std::string> {
+		std::string buffer{};
+		buffer.reserve(128);
+
+		while (true) {
+			this->editor_set_status_message(std::format("{}: {}", prompt, buffer));
+			this->editor_refresh_screen();
+
+			const int64_t c = this->editor_read_key();
+
+			if (c == '\x1b') {
+				this->editor_set_status_message("");
+				return std::nullopt;
+			} else if (c == '\r') {
+				if (buffer.size() != 0) {
+					this->editor_set_status_message(std::string{""});
+					return buffer;
+				}
+			} else if (c == BACKSPACE || c == (CTRL_KEY & 'h')) {
+				if (buffer.size() > 0) {
+					buffer.erase(buffer.size() - 1);
+				}
+			} else if (!std::iscntrl(c) && c < 128) {
+				buffer.push_back(c);
+			}
+		}
+	}
+
 	auto editor_process_keypress(const int64_t c) -> std::expected<void, KiloError> {
 		switch (c) {
 			break; case CTRL_KEY & 'q': {
@@ -605,6 +690,7 @@ private:
 			}
 
 			break; case '\r': {
+				this->enter();
 			}
 
 			break; case BACKSPACE: case CTRL_KEY & 'h': {
@@ -670,6 +756,10 @@ private:
 
 	auto save() -> void {
 		this->editor_write_file();
+	}
+
+	auto enter() -> void {
+		this->editor_insert_new_line();
 	}
 
 	auto backspace() -> void {
