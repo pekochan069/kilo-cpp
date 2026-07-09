@@ -505,7 +505,16 @@ private:
 		}
 
 		if (this->cursor_x > 0) {
-			this->editor_row_delete_char(this->rows[this->cursor_y], this->cursor_x - 1);
+			if (this->cursor_x == this->rows[this->cursor_y].row.size() + 1) {
+				if (this->cursor_y + 1 >= this->num_rows) {
+					return;
+				}
+				this->editor_row_append_string(this->rows[this->cursor_y], this->rows[this->cursor_y + 1].row);
+				this->editor_delete_row(this->cursor_y + 1);
+			} else {
+				this->editor_row_delete_char(this->rows[this->cursor_y], this->cursor_x - 1);
+			}
+
 			this->cursor_x -= 1;
 		} else {
 			this->cursor_x = this->rows[this->cursor_y - 1].row.size();
@@ -776,55 +785,54 @@ private:
 					this->quit_times -= 1;
 					return {};
 				}
-				this->quit();
+				this->process_quit();
 			}
 
 			break; case CTRL_KEY & 's': {
-				this->save();
+				this->process_save();
 			}
 
 			break; case CTRL_KEY & 'f': {
-				this->find();
+				this->process_find();
 			}
 
 			break; case '\r': {
-				this->enter();
+				this->process_enter();
 			}
 
 			break; case BACKSPACE: case CTRL_KEY & 'h': {
-				this->backspace();
+				this->process_backspace();
 			}
 
 			// Move Cursor
 			break; case ARROW_LEFT: {
-				this->arrow_left();
+				this->process_arrow_left();
 			}
 			break; case ARROW_RIGHT: {
-				this->arrow_right();
+				this->process_arrow_right();
 			}
 			break; case ARROW_UP: {
-				this->arrow_up();
+				this->process_arrow_up();
 			}
 			break; case ARROW_DOWN: {
-				this->arrow_down();	
+				this->process_arrow_down();	
 			}
 
 			break; case DELETE: {
-				this->cursor_x += 1;
-				this->backspace();
+				this->process_delete();
 			}
 
 			break; case HOME: {
-				this->home();
+				this->process_home();
 			}
 			break; case END: {
-				this->end();
+				this->process_end();
 			}
 			break; case PAGE_UP: {
-				this->page_up();
+				this->process_page_up();
 			}
 			break; case PAGE_DOWN: {
-				this->page_down();
+				this->process_page_down();
 			}
 
 			// Ignored
@@ -848,67 +856,72 @@ private:
 		return {};
 	}
 
-	auto quit() -> void {
+	auto process_quit() -> void {
 		this->should_run = false;
 	}
 
-	auto save() -> void {
+	auto process_save() -> void {
 		this->editor_write_file();
 	}
 
-	auto find() -> void {
+	auto process_find() -> void {
 		this->editor_find();
 	}
 
-	auto enter() -> void {
+	auto process_enter() -> void {
 		this->editor_insert_new_line();
 	}
 
-	auto backspace() -> void {
+	auto process_backspace() -> void {
 		this->editor_delete_char();
 	}
 
-	auto arrow_left() -> void {
+	auto process_arrow_left() -> void {
 		if (this->cursor_x > 0) {
 			this->cursor_x -= 1;
 		}
 	}
 
-	auto arrow_right() -> void {
+	auto process_arrow_right() -> void {
 		if (this->cursor_y < this->num_rows && this->cursor_x < this->rows[this->cursor_y].row.size()) {
 			this->cursor_x += 1;
 		}
 	}
 
-	auto arrow_up() -> void {
+	auto process_arrow_up() -> void {
 		if (this->cursor_y > 0) {
 			this->cursor_y -= 1;
 		}
 	}
 
-	auto arrow_down() -> void {
+	auto process_arrow_down() -> void {
 		if (this->cursor_y < this->num_rows) {
 			this->cursor_y += 1;
 		}
 	}
 
-	auto home() -> void {
+	auto process_delete() -> void {
+		this->cursor_x += 1;
+		this->process_backspace();
+	}
+
+	auto process_home() -> void {
 		this->cursor_x = 0;
 	}
 
-	auto end() -> void {
+	auto process_end() -> void {
 		if (this->cursor_y < this->num_rows) {
 			this->cursor_x = this->rows[this->cursor_y].row.size();
 		}
 	}
 
-	auto page_up() -> void {
+	auto process_page_up() -> void {
 		const size_t screen_rows = this->editor_config.screen_rows - 1;
 		this->cursor_y -= this->cursor_y < screen_rows ? this->cursor_y : screen_rows;
 		this->row_off -= this->row_off < screen_rows ? this->row_off : screen_rows;
 	}
 
-	auto page_down() -> void {
+	auto process_page_down() -> void {
 		const size_t screen_rows = this->editor_config.screen_rows - 1;
 		this->cursor_y += screen_rows;
 		if (this->cursor_y > this->num_rows) {
