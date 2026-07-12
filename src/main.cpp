@@ -27,7 +27,7 @@ using namespace std::string_view_literals;
 
 using Termios = struct termios;
 
-struct EditorConfig {
+struct Config {
 	Termios original_termios;
 	size_t screen_cols;
 	size_t screen_rows;
@@ -50,7 +50,7 @@ using ReadError = KiloError;
 using WriteError = KiloError;
 using FileReadError = KiloError;
 
-enum EditorKey {
+enum Key {
 	BACKSPACE = 127,
 	ARROW_LEFT = 1000,
 	ARROW_RIGHT = 1001,
@@ -63,21 +63,27 @@ enum EditorKey {
 	PAGE_DOWN = 1008,
 };
 
-enum class EditorHighlight {
+enum class Highlight {
 	Normal,
 	Number,
+	Match,
 };
 
 struct Row {
 	std::string row;
 	std::string render;
-	std::vector<EditorHighlight> highlight;
+	std::vector<Highlight> highlight;
 
 	Row(std::string&& row) : row{std::move(row)}, render{}, highlight{}
 	{}
 
 	Row(std::string&& row, std::string&& render) : row{std::move(row)}, render{std::move(render)}, highlight{}
 	{}
+};
+
+struct Syntax {
+	std::string_view filetype;
+	int flags;
 };
 
 
@@ -108,6 +114,10 @@ auto string_split(std::string_view str, char delimiter) {
 		});
 }
 
+auto is_separator(const char c) -> bool {
+	return std::isspace(c) || c == '\0' || (",.()+-/*=~%<>[];"sv).contains(c);
+}
+
 
 
 // Editor
@@ -126,6 +136,8 @@ public:
 		, quit_times{KILO_QUIT_TIMES}
 		, find_last_match{0}
 		, find_direction{0}
+		, saved_highlight_line{0}
+		, saved_highlight{}
 		, path{std::nullopt}
 		, filename{std::nullopt}
 		, status_message{}
@@ -142,7 +154,7 @@ public:
 			this->die(window_size.error().what());
 		}
 
-		this->editor_config = {
+		this->config = {
 			.original_termios = original_termios,
 			.screen_cols = window_size->col,
 			.screen_rows = window_size->row - 2,
@@ -151,7 +163,7 @@ public:
 		};
 	}
 	~Kilo() {
-		const auto clear_screen_result = this->editor_clear_screen();
+		const auto clear_screen_result = this->clear_screen();
 
 		if (!clear_screen_result.has_value()) {
 			this->die(clear_screen_result.error().what());
@@ -171,22 +183,22 @@ public:
 		this->enable_raw_mode();
 		if (file_path.has_value()) {
 			this->path = file_path;
-			this->editor_read_file(file_path.value());
+			this->read_file(file_path.value());
 		}
 
 		while (this->should_run) {
-			editor_refresh_screen();
+			refresh_screen();
 
-			const int64_t c = editor_read_key();
+			const int64_t c = read_key();
 
-			const auto editor_process_keypress_result = editor_process_keypress(c);
+			const auto editor_process_keypress_result = process_keypress(c);
 			if (!editor_process_keypress_result.has_value()) {
 				this->die(editor_process_keypress_result.error().what());
 			}
 		}
 	}
 
-	auto editor_set_status_message(std::string&& message) -> void {
+	auto set_status_message(std::string&& message) -> void {
 		this->status_message = std::move(message);
 		this->status_message_time = std::chrono::steady_clock::now();
 	}
@@ -195,7 +207,7 @@ private:
 	// Lifecycle
 
 	auto die(const std::string_view error_message) -> void {
-		[[maybe_unused]] auto result = this->editor_clear_screen();
+		[[maybe_unused]] auto result = this->clear_screen();
 
 		if (this->raw_mode_enabled) {
 			this->disable_raw_mode();
@@ -211,13 +223,13 @@ private:
 	// Terminal
 
 	auto disable_raw_mode() -> void {
-		if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &this->editor_config.original_termios)) {
+		if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &this->config.original_termios)) {
 			this->die("tcsetattr");
 		}
 	}
 
 	auto enable_raw_mode() -> void {
-		Termios raw = this->editor_config.original_termios;
+		Termios raw = this->config.original_termios;
 		raw.c_cflag &= ~(CS8);
 		raw.c_lflag &= ~(ECHO | ICANON | ISIG | IEXTEN); // disable echo, canonical mode, SIGINT (ctrl+c), SIGSTSP (ctrl+z), ctrl+c
 		raw.c_iflag &= ~(IXOFF | IXON | ICRNL | BRKINT | INPCK | ISTRIP); // disable (ctrl+s, ctrl+q), \r -> \n translation
@@ -233,7 +245,7 @@ private:
 		this->raw_mode_enabled = true;
 	}
 
-	auto editor_read_key() -> int64_t {
+	auto read_key() -> int64_t {
 		char c;
 
 		int nread;
@@ -385,20 +397,36 @@ private:
 
 	// Syntax Highlighting
 
-	auto editor_upadte_syntax(Row& row) -> void {
-		row.highlight = std::vector(row.render.size(), EditorHighlight::Normal);
+	auto update_syntax(Row& row) -> void {
+		row.highlight = std::vector(row.render.size(), Highlight::Normal);
 
-		for (size_t i = 0; i < row.render.size(); ++i) {
-			if (std::isdigit(row.render[i])) {
-				row.highlight[i] = EditorHighlight::Number;
+		int64_t previous_separator = 1;
+
+		const size_t render_size = row.render.size();
+		size_t i = 0;
+		while (i < render_size) {
+			const char c = row.render[i];
+			const Highlight previous_highlight = (i > 0) ? row.highlight[i - 1] : Highlight::Normal;
+
+			if ((std::isdigit(c) && (previous_separator || previous_highlight == Highlight::Number)) || (c == '.' && previous_highlight == Highlight::Number && i + 1 < render_size && std::isdigit(row.render[i + 1]))) {
+				row.highlight[i] = Highlight::Number;
+				++i;
+				previous_separator = 0;
+				continue;
 			}
+
+			previous_separator = is_separator(c);
+			++i;
 		}
 	}
 
-	auto editor_syntax_to_color(const EditorHighlight highlight) -> char {
+	auto syntax_to_color(const Highlight highlight) -> int64_t {
 		switch (highlight) {
-			break; case EditorHighlight::Number: {
+			break; case Highlight::Number: {
 				return 31;
+			}
+			break; case Highlight::Match: {
+				return 34;
 			}
 			break; default: {
 				return 37;
@@ -410,7 +438,7 @@ private:
 
 	// Row Operations
 
-	auto editor_render_row(const std::string& row) -> std::string {
+	auto render_row(const std::string& row) -> std::string {
 		std::string render{};
 
 		for (const char c : row) {
@@ -427,25 +455,26 @@ private:
 		return render;
 	}
 
-	auto editor_update_row(Row& row) -> void {
-		row.render = this->editor_render_row(row.row);
+	auto update_row(Row& row) -> void {
+		row.render = this->render_row(row.row);
 
-		this->editor_upadte_syntax(row);
+		this->update_syntax(row);
 	}
 
-	auto editor_insert_row(const size_t at, std::string&& row) -> void {
+	auto insert_row(const size_t at, std::string&& row) -> void {
 		if (at > this->num_rows) {
 			return;
 		}
 
-		std::string render = this->editor_render_row(row);
+		std::string render = this->render_row(row);
 
 		this->rows.insert(this->rows.begin() + at, Row{std::move(row), std::move(render)});
+		this->update_syntax(this->rows[at]);
 		this->num_rows += 1;
 		this->dirty += 1;
 	}
 
-	auto editor_row_render_x_to_cursor_x(const Row& row, const size_t rx) -> size_t {
+	auto row_render_x_to_cursor_x(const Row& row, const size_t rx) -> size_t {
 		const size_t row_size = row.row.size();
 		size_t current_rx = 0;
 
@@ -464,7 +493,7 @@ private:
 		return cx;
 	}
 
-	auto editor_row_cursor_x_to_render_x() -> size_t {
+	auto row_cursor_x_to_render_x() -> size_t {
 		const Row& row = this->rows[this->cursor_y];
 		
 		size_t render_x = 0;
@@ -480,31 +509,31 @@ private:
 		return render_x;
 	}
 
-	auto editor_row_insert_char(Row& row, const size_t at, const char c) -> void {
+	auto row_insert_char(Row& row, const size_t at, const char c) -> void {
 		const size_t cursor_x = at > row.row.size() ? row.row.size() : at;
 		row.row.insert(cursor_x, 1, c);
-		this->editor_update_row(row);
+		this->update_row(row);
 		this->dirty += 1;
 	}
 
-	auto editor_row_append_string(Row& row, const std::string_view str) -> void {
+	auto row_append_string(Row& row, const std::string_view str) -> void {
 		row.row.insert(row.row.end(), str.cbegin(), str.cend());
-		this->editor_update_row(row);
+		this->update_row(row);
 		this->dirty += 1;
 	}
 
 
-	auto editor_row_delete_char(Row& row, const size_t at) -> void {
+	auto row_delete_char(Row& row, const size_t at) -> void {
 		if (at >= row.row.size()) {
 			return;
 		}
 
 		row.row.erase(at, 1);
-		this->editor_update_row(row);
+		this->update_row(row);
 		this->dirty += 1;
 	}
 
-	auto editor_delete_row(const size_t at) -> void {
+	auto delete_row(const size_t at) -> void {
 		if (this->num_rows <= at) {
 			return;
 		}
@@ -519,16 +548,16 @@ private:
 
 	// Editor Operations
 
-	auto editor_insert_char(const char c) -> void {
+	auto insert_char(const char c) -> void {
 		if (this->cursor_y == this->num_rows) {
-			this->editor_insert_row(this->num_rows, "");
+			this->insert_row(this->num_rows, "");
 		}
 
-		this->editor_row_insert_char(this->rows[this->cursor_y], this->cursor_x, c);
+		this->row_insert_char(this->rows[this->cursor_y], this->cursor_x, c);
 		this->cursor_x += 1;
 	}
 
-	auto editor_delete_char() {
+	auto delete_char() {
 		if (this->cursor_y == this->num_rows) {
 			return;
 		}
@@ -541,28 +570,28 @@ private:
 				if (this->cursor_y + 1 >= this->num_rows) {
 					return;
 				}
-				this->editor_row_append_string(this->rows[this->cursor_y], this->rows[this->cursor_y + 1].row);
-				this->editor_delete_row(this->cursor_y + 1);
+				this->row_append_string(this->rows[this->cursor_y], this->rows[this->cursor_y + 1].row);
+				this->delete_row(this->cursor_y + 1);
 			} else {
-				this->editor_row_delete_char(this->rows[this->cursor_y], this->cursor_x - 1);
+				this->row_delete_char(this->rows[this->cursor_y], this->cursor_x - 1);
 			}
 
 			this->cursor_x -= 1;
 		} else {
 			this->cursor_x = this->rows[this->cursor_y - 1].row.size();
-			this->editor_row_append_string(this->rows[this->cursor_y - 1], this->rows[this->cursor_y].row);
-			this->editor_delete_row(this->cursor_y);
+			this->row_append_string(this->rows[this->cursor_y - 1], this->rows[this->cursor_y].row);
+			this->delete_row(this->cursor_y);
 			this->cursor_y -= 1;
 		}
 	}
 
-	auto editor_insert_new_line() -> void {
+	auto insert_new_line() -> void {
 		if (this->cursor_x == 0) {
-			this->editor_insert_row(this->cursor_y, "");
+			this->insert_row(this->cursor_y, "");
 		} else {
-			this->editor_insert_row(this->cursor_y + 1, this->rows[this->cursor_y].row.substr(this->cursor_x));
+			this->insert_row(this->cursor_y + 1, this->rows[this->cursor_y].row.substr(this->cursor_x));
 			this->rows[this->cursor_y].row.resize(this->cursor_x);
-			this->editor_update_row(this->rows[this->cursor_y]);
+			this->update_row(this->rows[this->cursor_y]);
 		}
 
 		this->cursor_y += 1;
@@ -599,7 +628,7 @@ private:
 		return {};
 	}
 
-	auto editor_read_file(const char* path) -> void {
+	auto read_file(const std::string& path) -> void {
 		std::ifstream ifs{path};
 		if (!ifs.is_open()) {
 			this->die("Cannot open file at " + std::string{path});
@@ -613,7 +642,7 @@ private:
 				break;
 			}
 
-			this->editor_insert_row(line_num, std::move(line));
+			this->insert_row(line_num, std::move(line));
 			line_num += 1;
 		}
 
@@ -628,12 +657,12 @@ private:
 		this->dirty = 0;
 	}
 
-	auto editor_write_file() -> void {
+	auto write_file() -> void {
 		if (!this->path) {
-			this->path = this->editor_prompt("Save as");
+			this->path = this->prompt("Save as");
 
 			if (!this->path.has_value()) {
-				this->editor_set_status_message("Save aborted");
+				this->set_status_message("Save aborted");
 				return;
 			}
 
@@ -647,7 +676,7 @@ private:
 		std::ofstream ofs{this->path.value()};
 
 		if (!ofs.is_open()) {
-			this->editor_set_status_message("Can't save!");
+			this->set_status_message("Can't save!");
 			return;
 		}
 
@@ -658,13 +687,18 @@ private:
 		ofs.close();
 
 		this->dirty = 0;
-		this->editor_set_status_message(std::format("File saved at {}", this->path.value()));
+		this->set_status_message(std::format("File saved at {}", this->path.value()));
 	}
 
 
 
 	// Find
-	auto editor_find_callback(const std::string_view query, const int64_t key) -> void {
+	auto find_callback(const std::string_view query, const int64_t key) -> void {
+		if (!this->saved_highlight.empty()) {
+			this->rows[this->saved_highlight_line].highlight = this->saved_highlight;
+			this->saved_highlight.clear();
+		}
+
 		if (key == '\r' || key == '\x1b') {
 			this->find_last_match = -1;
 			this->find_direction = 1;
@@ -695,26 +729,34 @@ private:
 				current = 0;
 			}
 
-			const Row& row = this->rows[current];
+			Row& row = this->rows[current];
 
-			const size_t find = row.row.find(query);
+			const size_t find = row.render.find(query);
 			if (find != std::string::npos) {
 				this->find_last_match = current;
 				this->cursor_y = static_cast<size_t>(current);
-				this->cursor_x = find;
+				this->cursor_x = this->row_render_x_to_cursor_x(row, find);
 				this->row_off = this->num_rows;
+
+				this->saved_highlight_line = current;
+				this->saved_highlight = row.highlight;
+
+				for (size_t i = find; i < find + query.size(); ++i) {
+					row.highlight[i] = Highlight::Match;
+				}
+
 				break;
 			}
 		}
 	}
 
-	auto editor_find() {
+	auto find() {
 		const size_t original_cursor_x = this->cursor_x;
 		const size_t original_cursor_y = this->cursor_y;
 		const size_t original_col_off = this->col_off;
 		const size_t original_row_off = this->row_off;
 
-		std::optional<std::string> optional_query = this->editor_prompt("Search", [this](const std::string_view query, const int64_t key){this->editor_find_callback(query, key);});
+		std::optional<std::string> optional_query = this->prompt("Search", [this](const std::string_view query, const int64_t key){this->find_callback(query, key);});
 		if (!optional_query) {
 			this->cursor_x = original_cursor_x;
 			this->cursor_y = original_cursor_y;
@@ -771,25 +813,25 @@ private:
 
 	// Input
 
-	auto editor_prompt(const std::string_view prompt, std::optional<std::function_ref<void(const std::string_view, const int64_t)>> callback = std::nullopt) -> std::optional<std::string> {
+	auto prompt(const std::string_view prompt, std::optional<std::function_ref<void(const std::string_view, const int64_t)>> callback = std::nullopt) -> std::optional<std::string> {
 		std::string buffer{};
 		buffer.reserve(128);
 
 		while (true) {
-			this->editor_set_status_message(std::format("{}: {} (ESC to cancel)", prompt, buffer));
-			this->editor_refresh_screen();
+			this->set_status_message(std::format("{}: {} (ESC to cancel)", prompt, buffer));
+			this->refresh_screen();
 
-			const int64_t c = this->editor_read_key();
+			const int64_t c = this->read_key();
 
 			if (c == '\x1b') {
-				this->editor_set_status_message("");
+				this->set_status_message("");
 				if (callback.has_value()) {
 					callback.value()(std::string_view{buffer}, c);
 				}
 				return std::nullopt;
 			} else if (c == '\r') {
 				if (buffer.size() != 0) {
-					this->editor_set_status_message(std::string{""});
+					this->set_status_message(std::string{""});
 					if (callback.has_value()) {
 						callback.value()(std::string_view{buffer}, c);
 					}
@@ -809,11 +851,11 @@ private:
 		}
 	}
 
-	auto editor_process_keypress(const int64_t c) -> std::expected<void, KiloError> {
+	auto process_keypress(const int64_t c) -> std::expected<void, KiloError> {
 		switch (c) {
 			break; case CTRL_KEY & 'q': {
 				if (this->dirty > 0 && this->quit_times > 0) {
-					this->editor_set_status_message(std::format("File has unsaved changes. Press Ctrl-Q {} times to quit.", this->quit_times));
+					this->set_status_message(std::format("File has unsaved changes. Press Ctrl-Q {} times to quit.", this->quit_times));
 					this->quit_times -= 1;
 					return {};
 				}
@@ -872,7 +914,7 @@ private:
 			break; case '\x1b': {}
 
 			break; default: {
-				this->editor_insert_char(c);
+				this->insert_char(c);
 			}
 		}
 
@@ -893,19 +935,19 @@ private:
 	}
 
 	auto process_save() -> void {
-		this->editor_write_file();
+		this->write_file();
 	}
 
 	auto process_find() -> void {
-		this->editor_find();
+		this->find();
 	}
 
 	auto process_enter() -> void {
-		this->editor_insert_new_line();
+		this->insert_new_line();
 	}
 
 	auto process_backspace() -> void {
-		this->editor_delete_char();
+		this->delete_char();
 	}
 
 	auto process_arrow_left() -> void {
@@ -948,13 +990,13 @@ private:
 	}
 
 	auto process_page_up() -> void {
-		const size_t screen_rows = this->editor_config.screen_rows - 1;
+		const size_t screen_rows = this->config.screen_rows - 1;
 		this->cursor_y -= this->cursor_y < screen_rows ? this->cursor_y : screen_rows;
 		this->row_off -= this->row_off < screen_rows ? this->row_off : screen_rows;
 	}
 
 	auto process_page_down() -> void {
-		const size_t screen_rows = this->editor_config.screen_rows - 1;
+		const size_t screen_rows = this->config.screen_rows - 1;
 		this->cursor_y += screen_rows;
 		if (this->cursor_y > this->num_rows) {
 			this->cursor_y = this->num_rows;
@@ -969,80 +1011,55 @@ private:
 
 	// Output
 
-	auto editor_clear_screen() -> std::expected<void, KiloError> {
+	auto clear_screen() -> std::expected<void, KiloError> {
 		return this->write_stdout("\x1b[?25l\x1b[2J\x1b[H", 13);
 	}
 
-	auto editor_clear_screen_to_buffer() -> void {
+	auto clear_screen_to_buffer() -> void {
 		this->append_buffer({'\x1b', '[', '?', '2', '5', 'l'});
 		// this->append_buffer({'\x1b', '[', '2', 'J'});
 		this->append_buffer({'\x1b', '[', 'H'});
 	}
 
-	auto editor_scroll() -> void {
+	auto scroll() -> void {
 		this->render_x = 0;
 		if (this->cursor_y < this->num_rows) {
-			this->render_x = this->editor_row_cursor_x_to_render_x();
+			this->render_x = this->row_cursor_x_to_render_x();
 		}
 
 		if (this->cursor_y < this->row_off) {
 			this->row_off = cursor_y;
 		}
-		if (this->cursor_y >= this->row_off + this->editor_config.screen_rows) {
-			this->row_off = this->cursor_y - this->editor_config.screen_rows + 1;
+		if (this->cursor_y >= this->row_off + this->config.screen_rows) {
+			this->row_off = this->cursor_y - this->config.screen_rows + 1;
 		}
 		if (this->render_x < this->col_off) {
 			this->col_off = render_x;
 		}
-		if (this->render_x >= this->col_off + this->editor_config.screen_cols) {
-			this->col_off = this->render_x - this->editor_config.screen_cols + 1;
+		if (this->render_x >= this->col_off + this->config.screen_cols) {
+			this->col_off = this->render_x - this->config.screen_cols + 1;
 		}
 	}
 
-	auto editor_draw_rows() -> void {
-		for (size_t y = 0; y < this->editor_config.screen_rows; ++y) {
-			const size_t file_row = y + this->row_off;
-
-			if (file_row >= this->num_rows) {
-				if (this->num_rows == 0 && y == this->editor_config.screen_rows / 3) [[unlikely]] {
-					if (this->editor_config.screen_cols < WELCOME_MESSAGE_LENGTH) {
-						size_t length = this->editor_config.screen_cols;
-						this->append_buffer(WELCOME_MESSAGE.cbegin(), length);
-					} else {
-						size_t length = WELCOME_MESSAGE_LENGTH;
-						size_t padding = (this->editor_config.screen_cols - length) / 2;
-
-						this->buffer.push_back('~');
-						padding -= 1;
-
-						this->append_buffer(std::string(padding, ' ' ));
-						this->append_buffer(WELCOME_MESSAGE.cbegin(), WELCOME_MESSAGE_PREFIX_LENGTH);
-						this->append_buffer(VERSION.cbegin(), VERSION_LENGTH);
-					}
+	auto draw_empty_screen() -> void {
+		for (size_t y = 0; y < this->config.screen_rows; ++y) {
+			if (y == this->config.screen_rows / 3) [[unlikely]] {
+				if (this->config.screen_cols < WELCOME_MESSAGE_LENGTH) {
+					size_t length = this->config.screen_cols;
+					this->append_buffer(WELCOME_MESSAGE.cbegin(), length);
 				} else {
+					size_t length = WELCOME_MESSAGE_LENGTH;
+					size_t padding = (this->config.screen_cols - length) / 2;
+
 					this->buffer.push_back('~');
+					padding -= 1;
+
+					this->append_buffer(std::string(padding, ' ' ));
+					this->append_buffer(WELCOME_MESSAGE.cbegin(), WELCOME_MESSAGE_PREFIX_LENGTH);
+					this->append_buffer(VERSION.cbegin(), VERSION_LENGTH);
 				}
 			} else {
-				size_t len = this->rows[file_row].render.size() < this->col_off ? 0 : this->rows[file_row].render.size() - this->col_off;
-
-				if (len > this->editor_config.screen_cols) {
-					len = this->editor_config.screen_cols;
-				}
-
-				auto it = this->rows[file_row].render.cbegin() + this->col_off;
-
-				for (size_t j = 0; j < len; ++j) {
-					const char c = *(it + j);
-					if (std::isdigit(c)) {
-						this->append_buffer({'\x1b', '[', '3', '1', 'm'});
-						this->append_buffer(c);
-						this->append_buffer({'\x1b', '[', '3', '9', 'm'});
-					} else {
-						this->append_buffer(c);
-					}
-				}
-
-				// this->append_buffer(&this->rows[file_row].render.c_str()[this->col_off], len);
+				this->buffer.push_back('~');
 			}
 
 			this->append_buffer({'\x1b', '[', 'K'});
@@ -1050,7 +1067,61 @@ private:
 		}
 	}
 
-	auto editor_draw_status_bar() -> void {
+	auto draw_rows() -> void {
+		if (this->num_rows == 0) {
+			this->draw_empty_screen();
+			return;
+		}
+		
+		for (size_t y = 0; y < this->config.screen_rows; ++y) {
+			const size_t file_row = y + this->row_off;
+
+			if (file_row >= this->num_rows) {
+				this->buffer.push_back('~');
+			} else {
+				size_t len = this->rows[file_row].render.size() < this->col_off ? 0 : this->rows[file_row].render.size() - this->col_off;
+
+				if (len > this->config.screen_cols) {
+					len = this->config.screen_cols;
+				}
+
+				int64_t current_color = -1;
+
+				for (size_t j = 0; j < len; ++j) {
+					const size_t index = this->col_off + j;
+					const char c = this->rows[file_row].render[index];
+					const Highlight hl = this->rows[file_row].highlight[index];
+
+					switch (hl) {
+						break; case Highlight::Normal: {
+							if (current_color != -1) {
+								this->append_buffer({'\x1b', '[', '3', '9', 'm'});
+								current_color = -1;
+							}
+
+							this->append_buffer(c);
+						}
+						break; default: {
+							const int64_t color = this->syntax_to_color(hl);
+							if (color != current_color) {
+								current_color = color;
+								this->append_buffer(std::format("\x1b[{:d}m", color));
+							}
+
+							this->append_buffer(c);
+						}
+					}
+				}
+
+				this->append_buffer({'\x1b', '[', '3', '9', 'm'});
+			}
+
+			this->append_buffer({'\x1b', '[', 'K'});
+			this->append_buffer({'\r', '\n'});
+		}
+	}
+
+	auto draw_status_bar() -> void {
 		const std::string status = std::format("{} - {} lines{}", this->filename.has_value() ? this->filename.value() : "[No Name]", this->num_rows, this->dirty > 0 ? " (modified)" : "");
 		const size_t status_length = status.length();
 
@@ -1059,11 +1130,11 @@ private:
 
 		this->append_buffer({'\x1b', '[', '7', 'm'});
 
-		const size_t length = status_length > this->editor_config.screen_cols ? this->editor_config.screen_cols : status_length;
+		const size_t length = status_length > this->config.screen_cols ? this->config.screen_cols : status_length;
 		this->append_buffer(status, length);
 
-		for (size_t i = status_length; i < this->editor_config.screen_cols; ++i) {
-			if (this->editor_config.screen_cols - i == cursor_y_at_length) [[unlikely]] {
+		for (size_t i = status_length; i < this->config.screen_cols; ++i) {
+			if (this->config.screen_cols - i == cursor_y_at_length) [[unlikely]] {
 				this->append_buffer(cursor_y_at);
 				break;
 			} else {
@@ -1074,10 +1145,10 @@ private:
 		this->append_buffer({'\r', '\n'});
 	}
 
-	auto editor_draw_message_bar() -> void {
+	auto draw_message_bar() -> void {
 		this->append_buffer({'\x1b', '[', 'K'});
 
-		const size_t length = this->status_message.size() > this->editor_config.screen_cols ? this->editor_config.screen_cols : this->status_message.size();
+		const size_t length = this->status_message.size() > this->config.screen_cols ? this->config.screen_cols : this->status_message.size();
 
 		const size_t time_diff = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - this->status_message_time).count();
 
@@ -1086,16 +1157,16 @@ private:
 		}
 	}
 
-	auto editor_refresh_screen() -> void {
-		this->editor_scroll();
+	auto refresh_screen() -> void {
+		this->scroll();
 
 		this->clear_buffer();
 
-		this->editor_clear_screen_to_buffer();
+		this->clear_screen_to_buffer();
 
-		this->editor_draw_rows();
-		this->editor_draw_status_bar();
-		this->editor_draw_message_bar();
+		this->draw_rows();
+		this->draw_status_bar();
+		this->draw_message_bar();
 
 		const std::string buffer = std::format("\x1b[{};{}H", (this->cursor_y - this->row_off) + 1, (this->render_x - this->col_off) + 1);
 		this->buffer.append_range(buffer);
@@ -1124,9 +1195,11 @@ private:
 	size_t quit_times;
 	int64_t find_last_match;
 	size_t find_direction;
+	size_t saved_highlight_line;
+	std::vector<Highlight> saved_highlight;
 
 	std::optional<std::string> path;
-	std::optional<std::string> filename;
+	std::optional<std::string_view> filename;
 
 	std::string status_message;
 	std::chrono::time_point<std::chrono::steady_clock> status_message_time;
@@ -1134,7 +1207,7 @@ private:
 	std::vector<Row> rows;
 	std::vector<char> buffer;
 
-	EditorConfig editor_config;
+	Config config;
 };
 
 int main(int argc, const char* argv[]) {
@@ -1142,7 +1215,7 @@ int main(int argc, const char* argv[]) {
 
 	Kilo kilo{};
 
-	kilo.editor_set_status_message("HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find");
+	kilo.set_status_message("HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find");
 	if (argc >= 2) {
 		kilo.run(argv[1]);
 	} else {
