@@ -51,7 +51,7 @@ using WriteError = KiloError;
 using FileReadError = KiloError;
 
 enum EditorKey {
-	BACKSPACE=127,
+	BACKSPACE = 127,
 	ARROW_LEFT = 1000,
 	ARROW_RIGHT = 1001,
 	ARROW_UP = 1002,
@@ -61,17 +61,22 @@ enum EditorKey {
 	END = 1006,
 	PAGE_UP = 1007,
 	PAGE_DOWN = 1008,
+};
 
+enum class EditorHighlight {
+	Normal,
+	Number,
 };
 
 struct Row {
 	std::string row;
 	std::string render;
+	std::vector<EditorHighlight> highlight;
 
-	Row(std::string&& row) : row{std::move(row)}, render{}
+	Row(std::string&& row) : row{std::move(row)}, render{}, highlight{}
 	{}
 
-	Row(std::string&& row, std::string&& render) : row{std::move(row)}, render{std::move(render)}
+	Row(std::string&& row, std::string&& render) : row{std::move(row)}, render{std::move(render)}, highlight{}
 	{}
 };
 
@@ -83,12 +88,12 @@ constexpr const char CTRL_KEY = 0b00011111;
 constexpr const size_t KILO_TABSTOP = 8;
 constexpr const size_t KILO_QUIT_TIMES = 3;
 
-// static constexpr const std::string_view VERSION = "0.0.1"sv;
-// static constexpr const std::string_view WELCOME_MESSAGE = "Kilo editor -- version "sv;
+static constexpr const std::string_view VERSION = "0.0.1"sv;
+static constexpr const std::string_view WELCOME_MESSAGE = "Kilo editor -- version "sv;
 
-// static constexpr const size_t VERSION_LENGTH = VERSION.size();
-// static constexpr const size_t WELCOME_MESSAGE_PREFIX_LENGTH = WELCOME_MESSAGE.size();
-// static constexpr const size_t WELCOME_MESSAGE_LENGTH = WELCOME_MESSAGE_PREFIX_LENGTH + VERSION_LENGTH;
+static constexpr const size_t VERSION_LENGTH = VERSION.size();
+static constexpr const size_t WELCOME_MESSAGE_PREFIX_LENGTH = WELCOME_MESSAGE.size();
+static constexpr const size_t WELCOME_MESSAGE_LENGTH = WELCOME_MESSAGE_PREFIX_LENGTH + VERSION_LENGTH;
 
 
 
@@ -378,6 +383,31 @@ private:
 
 
 
+	// Syntax Highlighting
+
+	auto editor_upadte_syntax(Row& row) -> void {
+		row.highlight = std::vector(row.render.size(), EditorHighlight::Normal);
+
+		for (size_t i = 0; i < row.render.size(); ++i) {
+			if (std::isdigit(row.render[i])) {
+				row.highlight[i] = EditorHighlight::Number;
+			}
+		}
+	}
+
+	auto editor_syntax_to_color(const EditorHighlight highlight) -> char {
+		switch (highlight) {
+			break; case EditorHighlight::Number: {
+				return 31;
+			}
+			break; default: {
+				return 37;
+			}
+		}
+	}
+
+
+
 	// Row Operations
 
 	auto editor_render_row(const std::string& row) -> std::string {
@@ -399,6 +429,8 @@ private:
 
 	auto editor_update_row(Row& row) -> void {
 		row.render = this->editor_render_row(row.row);
+
+		this->editor_upadte_syntax(row);
 	}
 
 	auto editor_insert_row(const size_t at, std::string&& row) -> void {
@@ -972,22 +1004,24 @@ private:
 			const size_t file_row = y + this->row_off;
 
 			if (file_row >= this->num_rows) {
-				// if (this->num_rows == 0 && y == 0) [[unlikely]] {
-				// 	if (this->editor_config.screen_cols < WELCOME_MESSAGE_LENGTH) {
-				// 		size_t length = this->editor_config.screen_cols;
-				// 		this->append_buffer(WELCOME_MESSAGE.cbegin(), length);
-				// 	} else {
-				// 		size_t length = WELCOME_MESSAGE_LENGTH;
-				// 		size_t padding = (this->editor_config.screen_cols - length) / 2;
+				if (this->num_rows == 0 && y == this->editor_config.screen_rows / 3) [[unlikely]] {
+					if (this->editor_config.screen_cols < WELCOME_MESSAGE_LENGTH) {
+						size_t length = this->editor_config.screen_cols;
+						this->append_buffer(WELCOME_MESSAGE.cbegin(), length);
+					} else {
+						size_t length = WELCOME_MESSAGE_LENGTH;
+						size_t padding = (this->editor_config.screen_cols - length) / 2;
 
-				// 		this->append_buffer(std::string(padding, ' ' ));
-				// 		this->append_buffer(WELCOME_MESSAGE.cbegin(), WELCOME_MESSAGE_PREFIX_LENGTH);
-				// 		this->append_buffer(VERSION.cbegin(), VERSION_LENGTH);
-				// 		this->append_buffer(std::string(padding, ' '));
-				// 	}
-				// } else {
+						this->buffer.push_back('~');
+						padding -= 1;
+
+						this->append_buffer(std::string(padding, ' ' ));
+						this->append_buffer(WELCOME_MESSAGE.cbegin(), WELCOME_MESSAGE_PREFIX_LENGTH);
+						this->append_buffer(VERSION.cbegin(), VERSION_LENGTH);
+					}
+				} else {
 					this->buffer.push_back('~');
-				// }
+				}
 			} else {
 				size_t len = this->rows[file_row].render.size() < this->col_off ? 0 : this->rows[file_row].render.size() - this->col_off;
 
@@ -995,7 +1029,20 @@ private:
 					len = this->editor_config.screen_cols;
 				}
 
-				this->append_buffer(&this->rows[file_row].render.c_str()[this->col_off], len);
+				auto it = this->rows[file_row].render.cbegin() + this->col_off;
+
+				for (size_t j = 0; j < len; ++j) {
+					const char c = *(it + j);
+					if (std::isdigit(c)) {
+						this->append_buffer({'\x1b', '[', '3', '1', 'm'});
+						this->append_buffer(c);
+						this->append_buffer({'\x1b', '[', '3', '9', 'm'});
+					} else {
+						this->append_buffer(c);
+					}
+				}
+
+				// this->append_buffer(&this->rows[file_row].render.c_str()[this->col_off], len);
 			}
 
 			this->append_buffer({'\x1b', '[', 'K'});
