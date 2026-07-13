@@ -1,3 +1,4 @@
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <optional>
 #include <print>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <vector>
 #include <ranges>
@@ -82,8 +84,9 @@ struct Row {
 };
 
 struct Syntax {
+	Highlight flag;
 	std::string_view filetype;
-	int flags;
+	std::vector<std::string_view> file_match;
 };
 
 
@@ -100,6 +103,14 @@ static constexpr const std::string_view WELCOME_MESSAGE = "Kilo editor -- versio
 static constexpr const size_t VERSION_LENGTH = VERSION.size();
 static constexpr const size_t WELCOME_MESSAGE_PREFIX_LENGTH = WELCOME_MESSAGE.size();
 static constexpr const size_t WELCOME_MESSAGE_LENGTH = WELCOME_MESSAGE_PREFIX_LENGTH + VERSION_LENGTH;
+
+static const std::array<Syntax, 1> HIGHLIGHT_DB = {
+	Syntax{
+		.flag = Highlight::Number,
+		.filetype = "c"sv,
+		.file_match = { "c"sv, "h"sv, "cpp"sv, "hpp"sv }
+	},
+};
 
 
 
@@ -140,6 +151,7 @@ public:
 		, saved_highlight{}
 		, path{std::nullopt}
 		, filename{std::nullopt}
+		, syntax{std::nullopt}
 		, status_message{}
 		, status_message_time{std::chrono::steady_clock::now()}
 		, rows{}
@@ -646,13 +658,33 @@ private:
 			line_num += 1;
 		}
 
+		ifs.close();	
+
 		const std::string_view path_view = std::string_view{path};
 		const size_t last_slash = path_view.rfind('/');
 		const std::string_view filename = path_view.substr(last_slash == path_view.npos ? 0 : (last_slash + 1));
 		
 		this->filename = filename;
 
-		ifs.close();	
+		const std::string_view file_extension_view = std::string_view{this->filename.value()};
+		const size_t last_dot = file_extension_view.rfind('.');
+		const std::string_view file_extension = file_extension_view.substr(last_dot == file_extension_view.npos ? 0 : (last_dot + 1));
+
+		std::optional<Syntax> new_syntax{std::nullopt};
+
+		for (const Syntax& syntax : HIGHLIGHT_DB) {
+			for (auto file_match : syntax.file_match) {
+				if (file_match == file_extension) {
+					new_syntax = syntax;
+					break;
+				}
+			}
+			if (!new_syntax) {
+				break;
+			}
+		}
+
+		std::exchange(this->syntax, std::move(new_syntax));
 
 		this->dirty = 0;
 	}
@@ -1125,8 +1157,8 @@ private:
 		const std::string status = std::format("{} - {} lines{}", this->filename.has_value() ? this->filename.value() : "[No Name]", this->num_rows, this->dirty > 0 ? " (modified)" : "");
 		const size_t status_length = status.length();
 
-		const std::string cursor_y_at = std::format("{}:{}/{}", this->cursor_y + 1, this->cursor_x + 1, this->num_rows);
-		const size_t cursor_y_at_length = cursor_y_at.length();
+		const std::string right = std::format("{} | {}:{}/{}", this->syntax.has_value() ? this->syntax.value().filetype : "no ft", this->cursor_y + 1, this->cursor_x + 1, this->num_rows);
+		const size_t right_length = right.length();
 
 		this->append_buffer({'\x1b', '[', '7', 'm'});
 
@@ -1134,8 +1166,8 @@ private:
 		this->append_buffer(status, length);
 
 		for (size_t i = status_length; i < this->config.screen_cols; ++i) {
-			if (this->config.screen_cols - i == cursor_y_at_length) [[unlikely]] {
-				this->append_buffer(cursor_y_at);
+			if (this->config.screen_cols - i == right_length) [[unlikely]] {
+				this->append_buffer(right);
 				break;
 			} else {
 				this->append_buffer(' ');
@@ -1200,6 +1232,7 @@ private:
 
 	std::optional<std::string> path;
 	std::optional<std::string_view> filename;
+	std::optional<Syntax> syntax;
 
 	std::string status_message;
 	std::chrono::time_point<std::chrono::steady_clock> status_message_time;
